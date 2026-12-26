@@ -19,10 +19,15 @@ pub const AGENT_BACKENDS_CALL_ENDPOINT: &str = "agentBackends/call";
 pub const AGENT_BACKENDS_WATCH_ENDPOINT: &str = "agentBackends/watch";
 pub const AGENT_BACKENDS_IMAGE_ENDPOINT: &str = "agentBackends/image";
 
+/// A matching CLI found inside a WSL distribution for an external backend.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentWslMatch {
     pub distro: String,
-    pub path: String,
+    pub executable_path: String,
+    pub version: Option<String>,
+    pub source: Option<String>,
+    /// `running` or `asleep` (cached from an earlier scan without waking the distro).
+    pub state: String,
 }
 
 impl AgentWslMatch {
@@ -31,8 +36,127 @@ impl AgentWslMatch {
         let distro = as_string(map.get("distro")).filter(|s| !s.is_empty())?;
         Some(AgentWslMatch {
             distro: distro.to_string(),
-            path: as_string(map.get("path")).unwrap_or("").to_string(),
+            executable_path: as_string(map.get("executablePath")).unwrap_or("").to_string(),
+            version: non_empty(map.get("version")),
+            source: non_empty(map.get("source")),
+            state: non_empty(map.get("state")).unwrap_or_else(|| "running".into()),
         })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state == "running"
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.state == "asleep"
+    }
+
+    pub fn to_json(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("distro".into(), Value::String(self.distro.clone()));
+        map.insert("executablePath".into(), Value::String(self.executable_path.clone()));
+        if let Some(version) = &self.version {
+            map.insert("version".into(), Value::String(version.clone()));
+        }
+        if let Some(source) = &self.source {
+            map.insert("source".into(), Value::String(source.clone()));
+        }
+        map.insert("state".into(), Value::String(self.state.clone()));
+        map
+    }
+}
+
+/// One CLI binary discovered inside a WSL distribution.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentWslCli {
+    pub backend_id: String,
+    pub command: String,
+    pub executable_path: String,
+    pub version: Option<String>,
+    pub source: Option<String>,
+}
+
+impl AgentWslCli {
+    pub fn from_json(json: &Value) -> Option<Self> {
+        let map = json.as_object()?;
+        Some(AgentWslCli {
+            backend_id: as_string(map.get("backendId")).unwrap_or("").to_string(),
+            command: as_string(map.get("command")).unwrap_or("").to_string(),
+            executable_path: as_string(map.get("executablePath")).unwrap_or("").to_string(),
+            version: non_empty(map.get("version")),
+            source: non_empty(map.get("source")),
+        })
+    }
+}
+
+/// One WSL distribution as reported by the Host.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentWslDistro {
+    pub name: String,
+    /// `running` or `asleep`.
+    pub state: String,
+    /// When `clis` were last probed inside this distro; `None` when never probed.
+    pub probed_at_ms: Option<i64>,
+    pub clis: Vec<AgentWslCli>,
+}
+
+impl AgentWslDistro {
+    pub fn from_json(json: &Value) -> Option<Self> {
+        let map = json.as_object()?;
+        let name = as_string(map.get("name"))?;
+        Some(AgentWslDistro {
+            name: name.to_string(),
+            state: non_empty(map.get("state")).unwrap_or_else(|| "asleep".into()),
+            probed_at_ms: as_int(map.get("probedAt")),
+            clis: as_list_or_empty(map.get("clis"))
+                .iter()
+                .filter_map(|row| {
+                    let row_map = row.as_object()?;
+                    if as_string(row_map.get("backendId")).is_none_or(|s| s.is_empty()) {
+                        return None;
+                    }
+                    AgentWslCli::from_json(row)
+                })
+                .collect(),
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state == "running"
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.state == "asleep"
+    }
+}
+
+/// Host-level WSL CLI discovery summary (Windows Hosts only; `None` on older Hosts).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentWslSnapshot {
+    pub available: bool,
+    pub enabled: bool,
+    pub distros: Vec<AgentWslDistro>,
+}
+
+impl AgentWslSnapshot {
+    pub fn from_json(json: Option<&Value>) -> Option<Self> {
+        let map = json.and_then(|v| v.as_object())?;
+        Some(AgentWslSnapshot {
+            available: as_bool(map.get("available")).unwrap_or(false),
+            enabled: as_bool(map.get("enabled")).unwrap_or(true),
+            distros: as_list_or_empty(map.get("distros"))
+                .iter()
+                .filter_map(AgentWslDistro::from_json)
+                .collect(),
+        })
+    }
+
+    pub fn has_running_distros(&self) -> bool {
+        self.distros.iter().any(|d| d.is_running())
+    }
+
+    pub fn has_clis(&self) -> bool {
+        self.distros.iter().any(|d| !d.clis.is_empty())
     }
 }
 
@@ -294,20 +418,26 @@ impl AgentBackendsSnapshot {
     }
 }
 
+/// Result of setting or clearing a built-in backend's custom CLI path override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentBackendPathResult {
-    pub backend_id: String,
-    pub path: Option<String>,
-    pub cli_found: Option<bool>,
+    pub backend: String,
+    pub override_path: Option<String>,
+    /// Fresh detection row returned immediately by the Host for `backend`.
+    pub item: Option<AgentBackendInfo>,
 }
 
 impl AgentBackendPathResult {
     pub fn from_json(json: &Value) -> Option<Self> {
         let map = json.as_object()?;
+        let item = map
+            .get("item")
+            .filter(|v| v.as_object().is_some_and(|item| as_string(item.get("id")).is_some_and(|s| !s.is_empty())))
+            .and_then(AgentBackendInfo::from_json);
         Some(AgentBackendPathResult {
-            backend_id: as_string(map.get("backendId"))?.to_string(),
-            path: non_empty(map.get("path")),
-            cli_found: as_bool(map.get("cliFound")),
+            backend: as_string(map.get("backend")).unwrap_or("").to_string(),
+            override_path: non_empty(map.get("overridePath")),
+            item,
         })
     }
 }
