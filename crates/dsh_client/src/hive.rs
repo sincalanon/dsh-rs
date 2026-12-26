@@ -465,7 +465,8 @@ impl HiveNode {
             (self.cards.lock().unwrap().get(&self.id).map(|c| c.seq).unwrap_or(0) + 1)
                 .max(min_seq + 1),
         );
-        self.learn(&self.id.clone(), seq, self.links.lock().unwrap().keys().cloned().collect(), self.boot.clone(), None);
+        let link_keys: Vec<String> = self.links.lock().unwrap().keys().cloned().collect();
+        self.learn(&self.id.clone(), seq, link_keys, self.boot.clone(), None);
     }
 
     fn learn(&self, about: &str, seq: i64, its_links: Vec<String>, boot: String, from: Option<&Arc<HiveLink>>) {
@@ -511,7 +512,9 @@ impl HiveNode {
                 self.cards.lock().unwrap().remove(&id);
             }
         }
-        for link in self.links.lock().unwrap().values().cloned().collect::<Vec<_>>() {
+        let links_snapshot: Vec<Arc<HiveLink>> =
+            self.links.lock().unwrap().values().cloned().collect();
+        for link in links_snapshot {
             if from.map(|f| !Arc::ptr_eq(&link, f)).unwrap_or(true) {
                 link.post(vec![
                     Value::String("node".into()),
@@ -672,7 +675,8 @@ impl HiveNode {
         peer: &str,
         write: Arc<dyn Fn(Vec<Value>) + Send + Sync>,
     ) -> Arc<HiveLink> {
-        if let Some(old) = self.links.lock().unwrap().get(peer) {
+        let old = self.links.lock().unwrap().get(peer).cloned();
+        if let Some(old) = old {
             old.down();
         }
         let link = Arc::new(HiveLink {
@@ -693,8 +697,15 @@ impl HiveNode {
             return link;
         }
         self.links.lock().unwrap().insert(peer.to_string(), link.clone());
-        for (about, card) in self.cards.lock().unwrap().iter() {
-            if about != &self.id {
+        let cards_snapshot: Vec<(String, NodeCard)> = self
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(about, card)| (about.clone(), card.clone()))
+            .collect();
+        for (about, card) in cards_snapshot {
+            if about != self.id {
                 link.post(vec![
                     Value::String("node".into()),
                     Value::String(about.clone()),
