@@ -14,3 +14,4 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 url = { workspace = true }
+flutter_rust_bridge = { workspace = true }

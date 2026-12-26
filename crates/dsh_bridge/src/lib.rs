@@ -5,21 +5,32 @@
 //! protocol client, remote transport and domain APIs; the Rust core is the
 //! single source of truth for wire behavior.
 //!
-//! Until the full `flutter_rust_bridge` codegen is wired into the app, this
-//! crate exposes the same surface as plain async Rust functions over JSON
-//! values, so the bridge can be tested and driven from a Dart FFI shim.
-//! The entry points below mirror the Dart `DshClient` / `RemoteAccount`
-//! extension surface one-for-one.
+//! The entry points below are annotated with `#[frb]` so
+//! `flutter_rust_bridge_codegen` can generate the Dart bindings. Until the
+//! codegen runs in the app, they are plain async Rust functions over JSON
+//! values, so the bridge can be tested and driven directly.
+//!
+//! Generate the Dart side with:
+//!
+//! ```sh
+//! flutter_rust_bridge_codegen generate \
+//!   --config-file crates/dsh_bridge/flutter_rust_bridge.yaml
+//! ```
+//!
+//! Then build the `cdylib` for the target platform and drop it into the
+//! Flutter app's `assets`.
 
 use dsh_client::DshClient;
 use dsh_core::carrier::MuxOptions;
 use dsh_core::connection::DshConnection;
 use dsh_remote::remote_account::{RemoteAccount, RemoteHost};
+use flutter_rust_bridge::frb;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Opens a local-engine client over HTTP + WebSocket.
+#[frb]
 pub fn connect_local(origin: &str, token: &str) -> Result<Arc<DshClient>, String> {
     let base = url::Url::parse(origin).map_err(|e| e.to_string())?;
     let authority = base.host_str().unwrap_or("").to_string();
@@ -40,6 +51,7 @@ pub fn connect_local(origin: &str, token: &str) -> Result<Arc<DshClient>, String
 }
 
 /// Lists sessions as JSON (`SessionSummary` rows).
+#[frb]
 pub async fn list_sessions(client: &DshClient) -> Result<Value, String> {
     let sessions = client.list_sessions().await.map_err(|e| e.to_string())?;
     Ok(json!(sessions
@@ -53,6 +65,7 @@ pub async fn list_sessions(client: &DshClient) -> Result<Value, String> {
 }
 
 /// Sends a prompt and returns the `requestId` for optimistic echo.
+#[frb]
 pub async fn prompt(client: &DshClient, session_id: &str, text: &str) -> Result<String, String> {
     client
         .prompt(
@@ -69,6 +82,7 @@ pub async fn prompt(client: &DshClient, session_id: &str, text: &str) -> Result<
 }
 
 /// Opens a remote account (identity + credentials + pins).
+#[frb]
 pub fn open_remote_account(
     secrets: Arc<dyn dsh_remote::secret_store::SecretStore>,
     server_url: Option<&str>,
@@ -81,6 +95,7 @@ pub fn open_remote_account(
 }
 
 /// Lists hosts for a remote account.
+#[frb]
 pub async fn list_hosts(account: &RemoteAccount) -> Result<Value, String> {
     let hosts = account.list_hosts().await.map_err(|e| e.to_string())?;
     Ok(json!(hosts
@@ -94,6 +109,7 @@ pub async fn list_hosts(account: &RemoteAccount) -> Result<Value, String> {
 }
 
 /// Convenience: connect over the encrypted remote tunnel (relay path).
+#[frb]
 pub async fn connect_remote(
     account: &RemoteAccount,
     host: &RemoteHost,
