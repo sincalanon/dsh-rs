@@ -1090,3 +1090,39 @@ impl TurnEndReason {
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+impl ModelSelection {
+    pub fn from_json(json: Option<&Value>) -> Option<Self> {
+        let map = json.and_then(|v| v.as_object())?;
+        let provider = as_string(map.get("provider"))?;
+        let model = as_string(map.get("model"))?;
+        Some(ModelSelection {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            reasoning_effort: as_string(map.get("reasoningEffort")).map(str::to_string),
+        })
+    }
+
+    pub fn to_json(&self) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        map.insert("provider".into(), Value::String(self.provider.clone()));
+        map.insert("model".into(), Value::String(self.model.clone()));
+        if let Some(effort) = &self.reasoning_effort {
+            map.insert("reasoningEffort".into(), Value::String(effort.clone()));
+        }
+        map
+    }
+
+    pub fn same_as(&self, other: Option<&ModelSelection>) -> bool {
+        other.is_some_and(|o| {
+            o.provider == self.provider && o.model == self.model && o.reasoning_effort == self.reasoning_effort
+        })
+    }
+}

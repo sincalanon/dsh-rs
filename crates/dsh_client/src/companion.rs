@@ -541,23 +541,6 @@ impl DshClient {
         Ok(CompanionSnapshot::from_json(try_decode_json(&response.text()).as_ref()))
     }
 
-    pub async fn companion_event(
-        &self,
-        event: &str,
-        timeout: Duration,
-    ) -> DshResult<CompanionSnapshot> {
-        let bridge = self.bridge()?;
-        let path = format!("{DSH_GO_COMPANION_PATH}/event");
-        let response = bridge
-            .post_json(&path, &json!({"event": event}), Some(timeout))
-            .await?;
-        if response.status_code != 200 {
-            return Err(companion_http_error(&path, &response));
-        }
-        CompanionSnapshot::from_json(try_decode_json(&response.text()).as_ref())
-            .ok_or_else(|| DshError::Protocol(format!("{path}: not a companion snapshot")))
-    }
-
     pub async fn companion_memories(&self, timeout: Duration) -> DshResult<CompanionMemories> {
         let bridge = self.bridge()?;
         let path = format!("{DSH_GO_COMPANION_PATH}/memories");
@@ -674,21 +657,25 @@ impl DshClient {
     }
 
     /// The bridge's process identity and this session's setting revision.
+    /// `None` only for a carrier/old bridge without this route.
     pub async fn companion_prompt_capability(
         &self,
         session_id: &str,
     ) -> DshResult<Option<CompanionPromptCapability>> {
-        let bridge = self.bridge()?;
-        let path = format!("{DSH_GO_COMPANION_PATH}/prompt-capability");
-        let response = bridge
-            .post_json(&path, &json!({"sessionId": session_id}), None)
-            .await?;
-        if response.status_code != 200 {
-            return Err(companion_http_error(&path, &response));
+        if !self.can_reach_dsh_go() {
+            return Ok(None);
         }
-        Ok(CompanionPromptCapability::from_json(
-            try_decode_json(&response.text()).as_ref(),
-        ))
+        let path = format!("{DSH_GO_COMPANION_PATH}/prompt-context");
+        let response = self
+            .bridge()?
+            .get_with_query(&path, &[("sessionId", session_id)], Some(Duration::from_secs(8)))
+            .await?;
+        if response.status_code == 404
+            && matches!(code_of(&response).as_deref(), None | Some("companion/not-found"))
+        {
+            return Ok(None);
+        }
+        Ok(Some(prompt_capability(&path, &response, session_id)?))
     }
 }
 
@@ -700,4 +687,362 @@ fn revision_of(path: &str, response: &dsh_core::connection::DshHttpResponse) -> 
         .and_then(|v| v.as_object().cloned())
         .and_then(|m| as_int(m.get("revision")))
         .ok_or_else(|| DshError::Protocol(format!("{path}: no revision")))
+}
+
+impl DshClient {
+    /// Whether this carrier can reach the `/dsh-go/v1/*` bridge routes.
+    pub fn can_reach_dsh_go(&self) -> bool {
+        self.http_carrier().is_some()
+    }
+
+    /// `POST /dsh-go/v1/companion/events`.
+    pub async fn companion_event(
+        &self,
+        read: &CompanionSnapshot,
+        event_type: &str,
+        timeout: Duration,
+    ) -> DshResult<CompanionSnapshot> {
+        let bridge = self.bridge()?;
+        let path = format!("{DSH_GO_COMPANION_PATH}/events");
+        let response = bridge
+            .post_json(
+                &path,
+                &json!({
+                    "storeId": read.store_id,
+                    "expectedRevision": read.revision,
+                    "type": event_type,
+                }),
+                Some(timeout),
+            )
+            .await?;
+        if response.status_code != 200 {
+            return Err(companion_http_error(&path, &response));
+        }
+        CompanionSnapshot::from_json(try_decode_json(&response.text()).as_ref())
+            .ok_or_else(|| DshError::Protocol(format!("{path}: not a companion snapshot")))
+    }
+
+    /// Keep an already spoken screen line in its bound conversation, without
+    /// another model request. Only a pre-admission schema refusal permits
+    /// sending the original five fields to an older bridge.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_companion_screen_line(
+        &self,
+        session_id: &str,
+        id: &str,
+        text: &str,
+        said_at_utc: i64,
+        source: &crate::model::ModelSelection,
+        saw: Option<&str>,
+        can_retry: &dyn Fn() -> bool,
+        retry_text: &dyn Fn() -> Option<String>,
+    ) -> DshResult<()> {
+        if let Some(saw) = saw {
+            if saw.chars().count() > 20 || saw.contains('\0') || !companion_scalar_text(saw, true) {
+                return Err(DshError::Protocol("invalid saw".into()));
+            }
+        }
+        let mut line = json!({
+            "sessionId": session_id,
+            "id": id,
+            "text": text,
+            "saidAtUtc": said_at_utc,
+            "source": Value::Object(source.to_json()),
+        });
+        if let Some(saw) = saw.filter(|s| !s.is_empty()) {
+            line["saw"] = Value::String(saw.to_string());
+        }
+        let mut prepare_retry = |line: &mut Value| -> bool {
+            if !can_retry() {
+                return false;
+            }
+            if let Some(words) = retry_text() {
+                line["text"] = Value::String(words);
+            } else {
+                return false;
+            }
+            line.as_object_mut().map(|m| m.remove("saw"));
+            true
+        };
+        if !self.can_reach_dsh_go() {
+            // No ordinary prompt fields: an older codec must reject this
+            // branch before it could admit a user message or start a model turn.
+            let send = |line: Value| {
+                let line = line.clone();
+                async move {
+                    self.rpc()
+                        .call(
+                            "session/prompt",
+                            json!({"request": {"kind": "companion-screen-line", "fields": line}})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            Some(Duration::from_secs(8)),
+                        )
+                        .await
+                }
+            };
+            match send(line.clone()).await {
+                Ok(_) => Ok(()),
+                Err(DshError::Remote(e))
+                    if line.get("saw").is_some()
+                        && matches!(e.code.as_str(), "gateway/arguments-invalid" | "gateway/input-invalid") =>
+                {
+                    if prepare_retry(&mut line) {
+                        send(line).await.map(|_| ())
+                    } else {
+                        Err(DshError::Remote(e))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let path = format!("{DSH_GO_COMPANION_PATH}/screen-lines");
+            let mut response = self
+                .bridge()?
+                .post_json(&path, &line, Some(Duration::from_secs(8)))
+                .await?;
+            if line.get("saw").is_some()
+                && response.status_code == 400
+                && response.content_type == "application/json"
+                && code_of(&response).as_deref() == Some("companion/invalid-request")
+                && prepare_retry(&mut line)
+            {
+                response = self
+                    .bridge()?
+                    .post_json(&path, &line, Some(Duration::from_secs(8)))
+                    .await?;
+            }
+            if response.status_code != 200 && response.status_code != 202 {
+                return Err(companion_http_error(&path, &response));
+            }
+            if try_decode_json(&response.text())
+                .and_then(|v| v.as_object().cloned())
+                .and_then(|m| as_string(m.get("status")).map(str::to_string))
+                .as_deref()
+                == Some("dropped")
+            {
+                return Err(DshError::Remote(RemoteError {
+                    code: "companion/screen-line-dropped".into(),
+                    message: "Companion screen line was dropped".into(),
+                    details: Default::default(),
+                }));
+            }
+            Ok(())
+        }
+    }
+
+    /// Bind a clean room to the phone archive before it can receive screen
+    /// lines. `false` means an older bridge/engine or relay; other failures
+    /// throw for caller policy.
+    pub async fn bind_companion_phone_memory(
+        &self,
+        session_id: &str,
+        archive_id: &str,
+        control_revision: i64,
+        history_after_seq: i64,
+    ) -> DshResult<bool> {
+        self.post_phone_memory_binding(
+            &format!("{DSH_GO_COMPANION_PATH}/phone-memory/bind"),
+            session_id,
+            archive_id,
+            control_revision,
+            history_after_seq,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Explicitly adopt an existing full-mode companion session into the
+    /// phone archive so it can continue receiving phone memory across
+    /// restarts.
+    pub async fn rebind_companion_phone_memory(
+        &self,
+        session_id: &str,
+        archive_id: &str,
+        control_revision: i64,
+        history_after_seq: i64,
+        if_unowned: bool,
+        if_owned: bool,
+    ) -> DshResult<bool> {
+        self.post_phone_memory_binding(
+            &format!("{DSH_GO_COMPANION_PATH}/phone-memory/rebind"),
+            session_id,
+            archive_id,
+            control_revision,
+            history_after_seq,
+            if_unowned,
+            if_owned,
+        )
+        .await
+    }
+
+    async fn post_phone_memory_binding(
+        &self,
+        path: &str,
+        session_id: &str,
+        archive_id: &str,
+        control_revision: i64,
+        history_after_seq: i64,
+        if_unowned: bool,
+        if_owned: bool,
+    ) -> DshResult<bool> {
+        if !self.can_reach_dsh_go() {
+            return Ok(false);
+        }
+        let expected = json!({
+            "sessionId": session_id,
+            "archiveId": archive_id,
+            "controlRevision": control_revision,
+            "historyAfterSeq": history_after_seq,
+        });
+        let mut payload = expected.clone();
+        if if_unowned {
+            payload["ifUnowned"] = Value::Bool(true);
+        }
+        if if_owned {
+            payload["ifOwned"] = Value::Bool(true);
+        }
+        let response = self
+            .bridge()?
+            .post_json(path, &payload, Some(Duration::from_secs(8)))
+            .await?;
+        let code = code_of(&response);
+        if (response.status_code == 404
+            && matches!(code.as_deref(), None | Some("route-not-found") | Some("companion/not-found")))
+            || (response.status_code == 409
+                && code.as_deref() == Some("companion/phone-memory-unsupported"))
+        {
+            return Ok(false);
+        }
+        if response.status_code != 200 {
+            return Err(companion_http_error(path, &response));
+        }
+        let body = try_decode_json(&response.text()).and_then(|v| v.as_object().cloned());
+        let confirmed = response.content_type == "application/json"
+            && body.as_ref().is_some_and(|body| {
+                ["sessionId", "archiveId", "controlRevision", "historyAfterSeq"]
+                    .iter()
+                    .all(|key| body.get(*key) == expected.get(*key))
+            });
+        if !confirmed {
+            return Err(DshError::Protocol(
+                "Unconfirmed companion phone memory binding".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Restore a replaced companion session without changing the Host
+    /// default.
+    pub async fn restore_companion_session_model(
+        &self,
+        session_id: &str,
+        model: &crate::model::ModelSelection,
+    ) -> DshResult<()> {
+        if self.can_reach_dsh_go() {
+            let path = format!("{DSH_GO_COMPANION_PATH}/restore-model");
+            let response = self
+                .bridge()?
+                .post_json(
+                    &path,
+                    &json!({"sessionId": session_id, "model": Value::Object(model.to_json())}),
+                    None,
+                )
+                .await?;
+            if response.status_code == 200 {
+                let body = try_decode_json(&response.text()).and_then(|v| v.as_object().cloned());
+                let confirmed = body.as_ref().is_some_and(|body| {
+                    body.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                        && crate::model::ModelSelection::from_json(body.get("model"))
+                            .is_some_and(|selected| selected.same_as(Some(model)))
+                });
+                if confirmed {
+                    return Ok(());
+                }
+                return Err(DshError::Protocol(
+                    "Unconfirmed companion model restoration".into(),
+                ));
+            }
+            if response.status_code != 404
+                || !matches!(code_of(&response).as_deref(), None | Some("companion/not-found"))
+            {
+                return Err(companion_http_error(&path, &response));
+            }
+        }
+        let Some(projection) = self.projections(session_id).await? else {
+            return Err(DshError::Remote(RemoteError {
+                code: "session/not-found".into(),
+                message: "Missing companion session".into(),
+                details: Default::default(),
+            }));
+        };
+        let next_model = projection
+            .values
+            .get("nextModel")
+            .and_then(|v| crate::model::ModelSelection::from_json(Some(v)));
+        if next_model.as_ref().is_some_and(|selected| selected.same_as(Some(model))) {
+            return Ok(());
+        }
+        Err(DshError::Remote(RemoteError {
+            code: "companion/model-restore-unavailable".into(),
+            message: "Select the previous model on this host".into(),
+            details: Default::default(),
+        }))
+    }
+
+    /// Send the pure App plan's update, then prompt with the SAME requestId.
+    /// Retry an uncertain HTTP outcome with identical bytes/id; never a new
+    /// id. The acknowledgement prepares context; it is not a human
+    /// user/message commit and must not consume the App's local event
+    /// snapshot.
+    pub async fn prepare_companion_prompt_context(
+        &self,
+        update: &Map<String, Value>,
+    ) -> DshResult<CompanionPromptCapability> {
+        if !self.can_reach_dsh_go() {
+            return Err(DshError::Protocol("Companion context needs an HTTP bridge".into()));
+        }
+        let path = format!("{DSH_GO_COMPANION_PATH}/prompt-context");
+        let response = self
+            .bridge()?
+            .post_json(&path, &Value::Object(update.clone()), Some(Duration::from_secs(8)))
+            .await?;
+        let session_id = as_string(update.get("sessionId")).unwrap_or("");
+        let value = prompt_capability(&path, &response, session_id)?;
+        if value.instance_id != as_string(update.get("instanceId")).unwrap_or("") {
+            return Err(DshError::Protocol(
+                "Companion context acknowledgement is from another instance".into(),
+            ));
+        }
+        Ok(value)
+    }
+}
+
+fn code_of(response: &dsh_core::connection::DshHttpResponse) -> Option<String> {
+    try_decode_json(&response.text())
+        .and_then(|v| v.as_object().cloned())
+        .and_then(|m| m.get("error").and_then(|v| v.as_object().cloned()))
+        .and_then(|e| as_string(e.get("code")).map(str::to_string))
+}
+
+fn prompt_capability(
+    path: &str,
+    response: &dsh_core::connection::DshHttpResponse,
+    session_id: &str,
+) -> DshResult<CompanionPromptCapability> {
+    if response.status_code != 200 {
+        return Err(companion_http_error(path, response));
+    }
+    let value = CompanionPromptCapability::from_json(try_decode_json(&response.text()).as_ref());
+    if response.content_type != "application/json" || value.is_none() || value.as_ref().unwrap().session_id != session_id {
+        return Err(DshError::Protocol(format!("{path}: not a companion prompt capability")));
+    }
+    Ok(value.unwrap())
+}
+
+fn companion_scalar_text(text: &str, _controls: bool) -> bool {
+    !text.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'))
+        && !text.trim().is_empty()
 }
