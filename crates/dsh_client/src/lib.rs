@@ -14,6 +14,7 @@
 pub mod agent_backends;
 pub mod agent_channel;
 pub mod client;
+pub mod device_hub;
 pub mod files;
 pub mod goals;
 pub mod hive;
@@ -28,6 +29,7 @@ pub mod session_export;
 pub mod speech;
 pub mod todos;
 pub mod transcript;
+pub mod workspaces;
 
 pub use client::{DshClient, SessionArchiveFilter, WatchOptions};
 pub use model::*;
