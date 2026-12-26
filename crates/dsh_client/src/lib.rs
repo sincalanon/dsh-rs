@@ -13,6 +13,7 @@
 
 pub mod agent_backends;
 pub mod agent_channel;
+pub mod agent_feeds;
 pub mod channels;
 pub mod client;
 pub mod companion;

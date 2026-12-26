@@ -30,6 +30,7 @@ type SocketConnector = Arc<
 
 pub struct AgentChannel {
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
+    feeds: Arc<crate::agent_feeds::AgentFeeds>,
     connect: SocketConnector,
     socket: Mutex<Option<Arc<AgentSocket>>>,
     pending: Mutex<HashMap<i64, oneshot::Sender<DshResult<Value>>>>,
@@ -37,6 +38,8 @@ pub struct AgentChannel {
     closed: AtomicBool,
     pushes_tx: broadcast::Sender<AgentChannelPush>,
     install_tx: broadcast::Sender<AgentInstallProgress>,
+    linked: Mutex<Option<bool>>,
+    link_guard: tokio::sync::Mutex<()>,
 }
 
 impl AgentChannel {
@@ -44,8 +47,15 @@ impl AgentChannel {
     pub fn new(connect: SocketConnector) -> Arc<Self> {
         let (pushes_tx, _) = broadcast::channel(64);
         let (install_tx, _) = broadcast::channel(64);
+        let feeds_push = pushes_tx.clone();
         let channel = Arc::new(AgentChannel {
             self_weak: std::sync::OnceLock::new(),
+            feeds: crate::agent_feeds::AgentFeeds::new(
+                Arc::new(move |push| {
+                    let _ = feeds_push.send(push);
+                }),
+                None,
+            ),
             connect,
             socket: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -53,6 +63,8 @@ impl AgentChannel {
             closed: AtomicBool::new(false),
             pushes_tx,
             install_tx,
+            linked: Mutex::new(None),
+            link_guard: tokio::sync::Mutex::new(()),
         });
         let _ = channel.self_weak.set(Arc::downgrade(&channel));
         channel
@@ -137,6 +149,10 @@ impl AgentChannel {
         let Ok(json) = serde_json::from_str::<Value>(text) else {
             return;
         };
+        if let Some(frame) = json.as_array() {
+            self.feeds.receive(frame);
+            return;
+        }
         let Some(message) = json.as_object() else {
             return;
         };
@@ -200,6 +216,7 @@ impl AgentChannel {
     }
 
     fn down(&self) {
+        self.feeds.down();
         *self.socket.lock().unwrap() = None;
         let pending: Vec<_> = self.pending.lock().unwrap().drain().collect();
         for (_, tx) in pending {
@@ -215,6 +232,7 @@ impl AgentChannel {
 
     pub async fn dispose(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.feeds.dispose();
         let socket = self.socket.lock().unwrap().take();
         if let Some(socket) = socket {
             socket.close().await;
@@ -252,6 +270,69 @@ impl AgentChannel {
             .ok_or_else(|| DshError::Protocol("agent-backends: invalid snapshot".into()))
     }
 
+    /// Whether the Host links as a node; asked once per connection, when a
+    /// session is first read. False for good once an older Host has said no.
+    /// Whether the Host links as a node; asked once per connection, when a
+    /// session is first read. False for good once an older Host has said no.
+    async fn link(&self) -> DshResult<bool> {
+        if let Some(linked) = *self.linked.lock().unwrap() {
+            return Ok(linked);
+        }
+        let _guard = self.link_guard.lock().await;
+        if let Some(linked) = *self.linked.lock().unwrap() {
+            return Ok(linked);
+        }
+        let linked = self.do_link().await.unwrap_or(false);
+        *self.linked.lock().unwrap() = Some(linked);
+        Ok(linked)
+    }
+
+
+    async fn do_link(&self) -> DshResult<bool> {
+        let node_id = self.feeds.node().id.clone();
+        let value = self
+            .request(
+                "link",
+                json!({"node": node_id}).as_object().unwrap().clone(),
+                Duration::from_secs(90),
+            )
+            .await?;
+        let Some(host) = value.as_object().and_then(|m| as_string(m.get("node"))) else {
+            return Ok(false);
+        };
+        let socket = self.open().await?;
+        let channel = self.upgrade();
+        self.feeds.linked(
+            &host,
+            Arc::new(move |frame| {
+                channel.socket_send(serde_json::to_string(&Value::Array(frame)).unwrap());
+            }),
+        );
+        Ok(self.feeds.is_linked())
+    }
+
+    fn socket_send(&self, text: String) {
+        if let Some(socket) = self.socket.lock().unwrap().clone() {
+            socket.send_text(text);
+        }
+    }
+
+    /// A session as `op` answers it: read as a feed where the Host links,
+    /// else with its whole log in the answer.
+    async fn attachment(&self, op: &str, mut args: Map<String, Value>) -> DshResult<AgentAttachment> {
+        if !self.link().await.unwrap_or(false) {
+            let value = self.request(op, args, Duration::from_secs(90)).await?;
+            return AgentAttachment::from_json(&value)
+                .ok_or_else(|| DshError::Protocol("agent-backends: invalid attachment".into()));
+        }
+        args.insert("feed".into(), Value::Bool(true));
+        let value = self.request(op, args, Duration::from_secs(90)).await?;
+        let Some(view) = value.as_object().cloned() else {
+            return Err(DshError::Protocol("agent-backends: invalid attachment view".into()));
+        };
+        self.feeds.follow(&view, Duration::from_secs(90)).await
+    }
+
     /// A null `cwd` starts in the Host's home folder.
     pub async fn create(
         &self,
@@ -272,9 +353,7 @@ impl AgentChannel {
         if let Some(mode) = mode {
             args.insert("mode".into(), Value::String(mode.into()));
         }
-        let value = self.request("open", args, Duration::from_secs(90)).await?;
-        AgentAttachment::from_json(&value)
-            .ok_or_else(|| DshError::Protocol("agent-backends: invalid attachment".into()))
+        self.attachment("open", args).await
     }
 
     pub async fn resume(
@@ -298,9 +377,7 @@ impl AgentChannel {
         if let Some(mode) = mode {
             args.insert("mode".into(), Value::String(mode.into()));
         }
-        let value = self.request("open", args, Duration::from_secs(90)).await?;
-        AgentAttachment::from_json(&value)
-            .ok_or_else(|| DshError::Protocol("agent-backends: invalid attachment".into()))
+        self.attachment("open", args).await
     }
 
     pub async fn preview(
@@ -326,18 +403,15 @@ impl AgentChannel {
     }
 
     pub async fn attach(&self, key: &str) -> DshResult<AgentAttachment> {
-        let value = self
-            .request(
-                "attach",
-                json!({"key": key}).as_object().unwrap().clone(),
-                Duration::from_secs(90),
-            )
-            .await?;
-        AgentAttachment::from_json(&value)
-            .ok_or_else(|| DshError::Protocol("agent-backends: invalid attachment".into()))
+        self.attachment(
+            "attach",
+            json!({"key": key}).as_object().unwrap().clone(),
+        )
+        .await
     }
 
     pub async fn detach(&self, key: &str) -> DshResult<()> {
+        self.feeds.leave(key);
         self.request(
             "detach",
             json!({"key": key}).as_object().unwrap().clone(),
