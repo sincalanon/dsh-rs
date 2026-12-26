@@ -14,6 +14,7 @@
 pub mod agent_backends;
 pub mod agent_channel;
 pub mod client;
+pub mod companion;
 pub mod device_hub;
 pub mod files;
 pub mod goals;
