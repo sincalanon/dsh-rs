@@ -133,3 +133,86 @@ fn memory_write_roundtrip() {
     assert_eq!(written["id"], json!("123e4567-e89b-12d3-a456-426614174001"));
     assert_eq!(written["expiresAt"], json!(null));
 }
+
+#[test]
+fn prompt_scope_currentness() {
+    let gen = dsh_core::mux::MuxGeneration {
+        number: 2,
+        client_id: "c1".into(),
+        home: "h".into(),
+    };
+    let scope = CompanionPromptScope {
+        generation: gen.clone(),
+        follow_epoch: 5,
+        session_scope: "watch-1".into(),
+        instance_id: "i1".into(),
+        session_id: "s1".into(),
+    };
+    assert!(scope.is_current(&gen, 5));
+    assert!(!scope.is_current(&gen, 6));
+    let older = dsh_core::mux::MuxGeneration {
+        number: 1,
+        client_id: "c1".into(),
+        home: "h".into(),
+    };
+    assert!(!scope.is_current(&older, 5));
+}
+
+#[test]
+fn prompt_commit_identity_validation() {
+    let gen = dsh_core::mux::MuxGeneration {
+        number: 1,
+        client_id: "c".into(),
+        home: "h".into(),
+    };
+    let scope = CompanionPromptScope {
+        generation: gen,
+        follow_epoch: 1,
+        session_scope: "w".into(),
+        instance_id: "i1".into(),
+        session_id: "s1".into(),
+    };
+    assert!(CompanionPromptCommit::new(scope.clone(), "req-1", vec!["e1".into()]).is_some());
+    assert!(CompanionPromptCommit::new(scope.clone(), "", vec![]).is_none());
+    assert!(CompanionPromptCommit::new(scope, "req-1", vec!["e1".into(), "e1".into()]).is_none());
+}
+
+#[test]
+fn prompt_commit_matches_user_message() {
+    let gen = dsh_core::mux::MuxGeneration {
+        number: 1,
+        client_id: "c".into(),
+        home: "h".into(),
+    };
+    let scope = CompanionPromptScope {
+        generation: gen.clone(),
+        follow_epoch: 1,
+        session_scope: "w".into(),
+        instance_id: "i1".into(),
+        session_id: "s1".into(),
+    };
+    let commit = CompanionPromptCommit::new(scope.clone(), "req-1", vec!["e1".into()]).unwrap();
+    let event = dsh_client::model::DshEvent::Log(dsh_client::model::SessionLogEvent::from_json(Some(
+        &json!({
+            "seq": 3, "time": 30, "type": "user/message",
+            "data": {
+                "id": "m1", "role": "user",
+                "content": [{"type": "text", "text": "hi"}],
+                "source": {"kind": "user", "rpcId": "req-1"}
+            }
+        }),
+    )));
+    assert_eq!(commit.committed_event_ids(&event, &scope, &scope, &gen, 1), vec!["e1".to_string()]);
+    // Wrong request id: no commit.
+    let other = dsh_client::model::DshEvent::Log(dsh_client::model::SessionLogEvent::from_json(Some(
+        &json!({
+            "seq": 3, "time": 30, "type": "user/message",
+            "data": {
+                "id": "m1", "role": "user",
+                "content": [{"type": "text", "text": "hi"}],
+                "source": {"kind": "user", "rpcId": "req-2"}
+            }
+        }),
+    )));
+    assert!(commit.committed_event_ids(&other, &scope, &scope, &gen, 1).is_empty());
+}

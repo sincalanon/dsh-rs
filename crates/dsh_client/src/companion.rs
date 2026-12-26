@@ -1046,3 +1046,108 @@ fn companion_scalar_text(text: &str, _controls: bool) -> bool {
     !text.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'))
         && !text.trim().is_empty()
 }
+
+/// Ownership captured when a synchronized session/follow subscription accepts
+/// events, before any asynchronous UI delivery. Never construct a new scope
+/// to label a late event from an old subscription. `session_scope` is the
+/// App's actual target/watch identity, replaced on mode/target changes
+/// (also A→B→A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionPromptScope {
+    pub generation: dsh_core::mux::MuxGeneration,
+    pub follow_epoch: u64,
+    /// The App's target/watch identity token.
+    pub session_scope: String,
+    pub instance_id: String,
+    pub session_id: String,
+}
+
+impl CompanionPromptScope {
+    /// Whether this scope still owns the live subscription: the follow
+    /// epoch is current and the mux generation matches.
+    pub fn is_current(&self, current_generation: &dsh_core::mux::MuxGeneration, current_follow_epoch: u64) -> bool {
+        self.follow_epoch == current_follow_epoch && self.generation == *current_generation
+    }
+
+    fn same_as(&self, other: &CompanionPromptScope) -> bool {
+        self.generation == other.generation
+            && self.follow_epoch == other.follow_epoch
+            && self.session_scope == other.session_scope
+            && self.instance_id == other.instance_id
+            && self.session_id == other.session_id
+    }
+}
+
+/// Matches one prepared event snapshot to the Host's durable human commit.
+/// This does not subscribe, send, or consume anything. Supply events from the
+/// synchronized session/follow log (or its validated snapshot), not inbox or
+/// optimistic UI messages. POST ACK and prompt/chat.send success only mean
+/// preparation/acceptance and cannot call this path as a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionPromptCommit {
+    pub scope: CompanionPromptScope,
+    pub request_id: String,
+    pub event_ids: Vec<String>,
+}
+
+fn prompt_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 128
+        && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+impl CompanionPromptCommit {
+    pub fn new(scope: CompanionPromptScope, request_id: &str, event_ids: Vec<String>) -> Option<Self> {
+        if !prompt_identity(&scope.instance_id)
+            || !prompt_identity(&scope.session_id)
+            || !prompt_identity(request_id)
+            || event_ids.len() > 8
+            || event_ids.iter().any(|id| !prompt_identity(id))
+            || event_ids.iter().collect::<std::collections::HashSet<_>>().len() != event_ids.len()
+        {
+            return None;
+        }
+        Some(CompanionPromptCommit {
+            scope,
+            request_id: request_id.to_string(),
+            event_ids,
+        })
+    }
+
+    /// `from` belongs to the original event callback; `current` is the
+    /// current selected target. A typed user/message alone carries no
+    /// session identity, so both ownership proofs are required.
+    pub fn committed_event_ids(
+        &self,
+        event: &crate::model::DshEvent,
+        from: &CompanionPromptScope,
+        current: &CompanionPromptScope,
+        current_generation: &dsh_core::mux::MuxGeneration,
+        current_follow_epoch: u64,
+    ) -> Vec<String> {
+        let crate::model::DshEvent::Log(log) = event else {
+            return Vec::new();
+        };
+        if log.type_ != "user/message" || log.seq < 0 {
+            return Vec::new();
+        }
+        let message = crate::model::Message::from_json(Some(&serde_json::Value::Object(log.data.clone())));
+        if message.role != crate::model::MessageRole::User
+            || message.source.kind != "user"
+            || message.source.raw.contains_key("principal")
+            || message.source.request_id() != Some(self.request_id.as_str())
+        {
+            return Vec::new();
+        }
+        if !self.scope.same_as(from)
+            || !self.scope.same_as(current)
+            || !self.scope.is_current(current_generation, current_follow_epoch)
+        {
+            return Vec::new();
+        }
+        // Queue edits legitimately change text while preserving rpcId and
+        // the physical-event snapshot. Text comparison would discard that
+        // receipt.
+        self.event_ids.clone()
+    }
+}

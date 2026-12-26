@@ -4,6 +4,7 @@ members = [
     "crates/dsh_core",
     "crates/dsh_remote",
     "crates/dsh_client",
+    "crates/dsh_bridge",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ httpdate = "1"
 webrtc = "0.13"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"

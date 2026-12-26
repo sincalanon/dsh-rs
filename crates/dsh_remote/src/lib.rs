@@ -10,6 +10,7 @@
 //! dial/session, secure channel, RPC client, tunnel carrier, account and
 //! device pairing, session transfer, WebRTC transport.
 
+pub mod backup_store;
 pub mod control;
 pub mod control_lease;
 pub mod dsh_web;
