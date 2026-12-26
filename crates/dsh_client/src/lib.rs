@@ -12,6 +12,7 @@
 //! watch, `ChatTranscript` reducer, companion/hive/agent-backend APIs.
 
 pub mod agent_backends;
+pub mod agent_team;
 pub mod agent_channel;
 pub mod agent_feeds;
 pub mod agent_remote;

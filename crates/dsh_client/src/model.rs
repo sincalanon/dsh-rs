@@ -46,6 +46,11 @@ impl SessionProjections {
         self.values.contains_key(key)
     }
 
+    /// The `agentTeam` projection value, when present and well-formed.
+    pub fn agent_team(&self) -> Option<crate::agent_team::TeamSnapshot> {
+        crate::agent_team::TeamSnapshot::from_json(self.values.get("agentTeam"))
+    }
+
     pub fn title(&self) -> Option<&str> {
         as_string(self.values.get("title"))
     }
