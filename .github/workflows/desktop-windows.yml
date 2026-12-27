@@ -26,6 +26,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The Flutter UI lives upstream in dsh-Go; fetch it into app/ so this
+      # workflow builds the same UI the phone app ships.
+      - name: Fetch Flutter app from upstream dsh-Go
+        run: |
+          git clone --depth 1 https://github.com/ccch1mneyyy/dsh-Go.git upstream
+          robocopy upstream/app app /E /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+          if ($LASTEXITCODE -gt 7) { exit 1 }
+          Remove-Item -Recurse -Force upstream
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
