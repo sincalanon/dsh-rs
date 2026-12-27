@@ -2,8 +2,8 @@ name: Desktop Windows
 
 # Builds the Flutter Windows desktop app (the same UI as the phone app,
 # with the Rust core bridged in via flutter_rust_bridge) into a zip bundle.
-# The app/windows/ runner is maintained upstream in dsh-Go; this workflow
-# builds whatever is checked out in app/.
+# The Flutter app is vendored in this repository (app/, packages/, runtime/)
+# with dsh-rs localizations applied; no upstream contact at build time.
 
 on:
   push:
@@ -25,29 +25,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
-      # The Flutter UI lives upstream in dsh-Go; fetch it into app/ so this
-      # workflow builds the same UI the phone app ships.
-      - name: Fetch Flutter app from upstream dsh-Go
-        run: |
-          git clone --depth 1 https://github.com/ccch1mneyyy/dsh-Go.git upstream
-          Copy-Item upstream/app app -Recurse -Force
-          Copy-Item upstream/packages packages -Recurse -Force
-          Copy-Item upstream/runtime runtime -Recurse -Force
-          Remove-Item -Recurse -Force upstream
-
-      # dsh-rs localizations: remove upstream author / Whale Island / star
-      # surfaces and point updates at this repository.
-      - name: Apply dsh-rs patches
-        shell: pwsh
-        run: |
-          Get-ChildItem -Recurse -File patches/app | ForEach-Object {
-            $rel = $_.FullName.Substring((Resolve-Path patches/app).Path.Length + 1)
-            $dest = Join-Path (Get-Location) ("app/" + $rel)
-            New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
-            Copy-Item $_.FullName $dest -Force
-            Write-Host "patched: $rel"
-          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
