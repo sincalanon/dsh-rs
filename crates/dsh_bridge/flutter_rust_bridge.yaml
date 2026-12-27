@@ -3,5 +3,5 @@
 #   flutter_rust_bridge_codegen generate --config-file crates/dsh_bridge/flutter_rust_bridge.yaml
 rust_input: crate::api
 rust_root: .
-dart_output: ../app/lib/bridge
+dart_output: app/lib/bridge
 dart_format_line_length: 100
