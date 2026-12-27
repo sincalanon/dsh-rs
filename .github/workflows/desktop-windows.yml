@@ -52,6 +52,17 @@ jobs:
       - name: Install flutter_rust_bridge codegen
         run: cargo install flutter_rust_bridge_codegen --locked
 
+      - name: Add flutter_rust_bridge to app pubspec
+        shell: pwsh
+        run: |
+          $pubspec = "app/pubspec.yaml"
+          $text = Get-Content $pubspec -Raw
+          if ($text -notmatch 'flutter_rust_bridge:') {
+            $text = $text -replace '(?m)^(dependencies:\s*\r?\n)', "`$1  flutter_rust_bridge: ^2.0.0`r`n"
+            Set-Content $pubspec -Value $text -NoNewline
+          }
+          Select-String -Path $pubspec -Pattern 'flutter_rust_bridge'
+
       - name: Generate Rust bridge bindings
         run: flutter_rust_bridge_codegen generate --config-file crates/dsh_bridge/flutter_rust_bridge.yaml
 
