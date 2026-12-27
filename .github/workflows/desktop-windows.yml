@@ -33,6 +33,7 @@ jobs:
           git clone --depth 1 https://github.com/ccch1mneyyy/dsh-Go.git upstream
           Copy-Item upstream/app app -Recurse -Force
           Copy-Item upstream/packages packages -Recurse -Force
+          Copy-Item upstream/runtime runtime -Recurse -Force
           Remove-Item -Recurse -Force upstream
 
       - name: Install Rust toolchain
