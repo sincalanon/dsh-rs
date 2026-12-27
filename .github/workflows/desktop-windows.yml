@@ -1,0 +1,78 @@
+name: Desktop Windows
+
+# Builds the Flutter Windows desktop app (the same UI as the phone app,
+# with the Rust core bridged in via flutter_rust_bridge) into a zip bundle.
+# The app/windows/ runner is maintained upstream in dsh-Go; this workflow
+# builds whatever is checked out in app/.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_WINDOWS_VERSION: 22.24.0
+
+jobs:
+  build:
+    name: Windows x64 desktop bundle
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Install flutter_rust_bridge codegen
+        run: cargo install flutter_rust_bridge_codegen --locked
+
+      - name: Generate Rust bridge bindings
+        run: flutter_rust_bridge_codegen generate --config-file crates/dsh_bridge/flutter_rust_bridge.yaml
+
+      - name: Download Node for Windows
+        run: |
+          $url = "https://nodejs.org/dist/v${{ env.NODE_WINDOWS_VERSION }}/node-v${{ env.NODE_WINDOWS_VERSION }}-win-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile node.zip
+          Expand-Archive node.zip -DestinationPath node-dist
+          New-Item -ItemType Directory -Force -Path dist/node | Out-Null
+          Copy-Item "node-dist/node-v${{ env.NODE_WINDOWS_VERSION }}-win-x64/node.exe" dist/node/
+          Copy-Item "node-dist/node-v${{ env.NODE_WINDOWS_VERSION }}-win-x64/node_modules" dist/node/ -Recurse
+
+      - name: Build Windows release
+        working-directory: app
+        run: flutter build windows --release
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $bundle = "app/build/windows/x64/runner/Release"
+          New-Item -ItemType Directory -Force -Path dist/dsh-go-windows-x64 | Out-Null
+          Copy-Item "$bundle/*" dist/dsh-go-windows-x64/ -Recurse
+          Copy-Item dist/node dist/dsh-go-windows-x64/ -Recurse
+          Copy-Item README.md dist/dsh-go-windows-x64/
+          Compress-Archive -Path dist/dsh-go-windows-x64 -DestinationPath dist/dsh-go-windows-x64.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-go-windows-x64
+          path: dist/dsh-go-windows-x64.zip
+          if-no-files-found: error
