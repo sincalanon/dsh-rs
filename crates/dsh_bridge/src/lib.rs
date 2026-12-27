@@ -32,11 +32,15 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[frb(opaque)]
-pub struct BridgeClient(pub Arc<DshClient>);
+pub mod api {
+    use super::*;
+    use flutter_rust_bridge::frb;
 
-#[frb(opaque)]
-pub struct BridgeAccount(pub Arc<RemoteAccount>);
+    #[frb(opaque)]
+    pub struct BridgeClient(pub Arc<DshClient>);
+
+    #[frb(opaque)]
+    pub struct BridgeAccount(pub Arc<RemoteAccount>);
 
 /// Opens a local-engine client over HTTP + WebSocket.
 #[frb]
@@ -148,4 +152,5 @@ pub async fn connect_remote(
         carrier,
         MuxOptions::default(),
     ))))
+}
 }

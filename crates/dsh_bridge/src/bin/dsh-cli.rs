@@ -7,7 +7,7 @@
 //! The token comes from the `DSH_TOKEN` environment variable when `--token`
 //! is omitted.
 
-use dsh_bridge::{connect_local, list_sessions, prompt};
+use dsh_bridge::api::{connect_local, list_sessions, prompt};
 use std::env;
 
 #[tokio::main]
