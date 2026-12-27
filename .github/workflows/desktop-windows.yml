@@ -36,6 +36,19 @@ jobs:
           Copy-Item upstream/runtime runtime -Recurse -Force
           Remove-Item -Recurse -Force upstream
 
+      # dsh-rs localizations: remove upstream author / Whale Island / star
+      # surfaces and point updates at this repository.
+      - name: Apply dsh-rs patches
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse -File patches/app | ForEach-Object {
+            $rel = $_.FullName.Substring((Resolve-Path patches/app).Path.Length + 1)
+            $dest = Join-Path (Get-Location) ("app/" + $rel)
+            New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+            Copy-Item $_.FullName $dest -Force
+            Write-Host "patched: $rel"
+          }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
