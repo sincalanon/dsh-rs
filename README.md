@@ -31,15 +31,25 @@ cargo clippy --all-targets    # warnings only (dead fields, type complexity)
 
 ## Status
 
-Core migration is complete: protocol, transport, domain APIs and the
-`_AgentFeeds` link mode all have Rust counterparts with tests. The
-remaining work is integration, not porting:
+Core migration is complete and verified: protocol, transport, domain
+APIs, the `_AgentFeeds` link mode, the encrypted backup store and the
+`dsh_bridge` entry points all have Rust counterparts with tests
+(143 passing). Releases are built by GitHub Actions (Windows +
+Linux x86_64/aarch64) — see the [Releases](https://github.com/sincalanon/dsh-rs/releases)
+page.
 
-- `flutter_rust_bridge` codegen wiring into the Flutter app.
-- `CompanionPromptScope` delivery (App-level ownership) is modeled; the
-  App-side subscription wiring is Flutter's job.
-- The `dsh_remote` local encrypted backup store is complete; the App's
-  backup UI still calls the Dart layer until the bridge lands.
+What remains is Flutter-side integration only (requires a Flutter SDK):
+
+- Run `flutter_rust_bridge_codegen` with
+  `crates/dsh_bridge/flutter_rust_bridge.yaml` to generate the Dart
+  bindings, then cross-compile `dsh_bridge` for Android/iOS and swap
+  the App's `packages/dsh_client` calls for the generated bindings
+  (see `crates/dsh_bridge/FLUTTER_INTEGRATION.md`).
+- Wire `CompanionPromptScope` / `CompanionPromptCommit` into the App's
+  session/follow subscription (the ownership model is implemented and
+  tested in `crates/dsh_client/src/companion.rs`).
+
+The Rust core itself needs no further porting work.
 
 ## Advantages over the Dart original
 
