@@ -20,7 +20,7 @@ serde_json = "1"
 thiserror = "2"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "cookies", "socks"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 http = "1"
