@@ -31,8 +31,7 @@ jobs:
       - name: Fetch Flutter app from upstream dsh-Go
         run: |
           git clone --depth 1 https://github.com/ccch1mneyyy/dsh-Go.git upstream
-          robocopy upstream/app app /E /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
-          if ($LASTEXITCODE -gt 7) { exit 1 }
+          Copy-Item upstream/app app -Recurse -Force
           Remove-Item -Recurse -Force upstream
 
       - name: Install Rust toolchain
